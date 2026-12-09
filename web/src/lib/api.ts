@@ -59,6 +59,8 @@ export class ApiError extends Error {
 // A localStorage flag avoids a pointless refresh call for visitors who never logged in.
 
 const SESSION_FLAG = "sl_session";
+/** A logout that couldn't reach the API; the server session is revoked once it can. */
+const LOGOUT_FLAG = "sl_logout";
 
 type AuthState = { status: "loading" | "ready"; user: User | null };
 
@@ -85,8 +87,12 @@ export const authStore = {
 
 function applyAuth(res: AuthResponse | null) {
   accessToken = res?.access_token ?? null;
-  if (res) localStorage.setItem(SESSION_FLAG, "1");
-  else localStorage.removeItem(SESSION_FLAG);
+  if (res) {
+    localStorage.setItem(SESSION_FLAG, "1");
+    localStorage.removeItem(LOGOUT_FLAG);
+  } else {
+    localStorage.removeItem(SESSION_FLAG);
+  }
   setState({ status: "ready", user: res?.user ?? null });
 }
 
@@ -115,23 +121,61 @@ export function refreshSession(): Promise<boolean> {
   return refreshing;
 }
 
+/** Logged in on this device, even if the session couldn't be refreshed yet (opened offline). */
+export const hasSession = () => !!localStorage.getItem(SESSION_FLAG);
+
+/**
+ * Before sending queued changes: a session that couldn't refresh (the app opened offline) gets
+ * another try, so the changes carry the user's name.
+ */
+export async function sessionReady() {
+  if (!accessToken && hasSession()) await refreshSession();
+}
+
+let watching = false;
+
 export function initAuth() {
+  if (!watching) {
+    watching = true;
+    // Back online: finish what the app couldn't do offline.
+    const resume = () => {
+      if (document.visibilityState !== "visible") return;
+      void sendLogout();
+      void sessionReady();
+    };
+    window.addEventListener("online", resume);
+    document.addEventListener("visibilitychange", resume);
+    void sendLogout();
+  }
   // The callback page performs its own refresh right after login.
   if (location.pathname.startsWith("/auth/callback")) return;
-  if (localStorage.getItem(SESSION_FLAG)) void refreshSession();
+  if (hasSession()) void refreshSession();
   else setState({ status: "ready", user: null });
 }
 
 export function startLogin(provider: "google" | "github") {
+  // The new login replaces the old cookie, so a pending logout has nothing left to do.
+  localStorage.removeItem(LOGOUT_FLAG);
   sessionStorage.setItem("sl_return", location.pathname + location.search);
   // External: the API host, not a Next.js page.
   // eslint-disable-next-line @next/next/no-location-assign-relative-destination
   location.assign(`${API_URL}/auth/${provider}`);
 }
 
+/** Logging out works offline: the app forgets the user now and the API revokes the session later. */
 export async function logout() {
-  await fetch(`${API_URL}/auth/logout`, { method: "POST", credentials: "include" }).catch(() => {});
+  localStorage.setItem(LOGOUT_FLAG, "1");
   applyAuth(null);
+  await sendLogout();
+}
+
+async function sendLogout() {
+  if (!localStorage.getItem(LOGOUT_FLAG)) return;
+  const ok = await fetch(`${API_URL}/auth/logout`, { method: "POST", credentials: "include" }).then(
+    (r) => r.ok,
+    () => false,
+  );
+  if (ok) localStorage.removeItem(LOGOUT_FLAG);
 }
 
 export async function setUsername(username: string) {
@@ -168,6 +212,12 @@ export async function api<T>(path: string, { method = "GET", body, token, header
     throw new ApiError(res.status, data.error ?? res.statusText);
   }
   return res.status === 204 ? (undefined as T) : res.json();
+}
+
+/** A list's link token: 128 random bits in base64url, the same shape the API makes. */
+export function newToken(): string {
+  const b = crypto.getRandomValues(new Uint8Array(16));
+  return btoa(String.fromCharCode(...b)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
 /** crypto.randomUUID needs a secure context, which a phone hitting a LAN dev server isn't. */
