@@ -15,6 +15,7 @@ import {
   onDiscard,
   queueAdd,
   queueDelete,
+  queueDeleteList,
   queueMove,
   queueQuantity,
   queueRename,
@@ -112,6 +113,13 @@ export function ListView() {
   }, [loaded, detail, token]);
   const pending = usePendingItems(detail?.list.id ?? null);
   const { ops } = useOutbox();
+  // Made offline and not on the server yet: no socket until it is, then fetch the server's copy.
+  const unsynced = !!token && ops.some((o) => o.kind === "create" && o.token === token);
+  const wasUnsynced = useRef(unsynced);
+  useEffect(() => {
+    if (wasUnsynced.current && !unsynced) load();
+    wasUnsynced.current = unsynced;
+  }, [unsynced, load]);
 
   const patchItems = (fn: (items: Item[]) => Item[]) => setDetail(withItems(fn));
   const upsert = (item: Item) => setDetail(upserting(item));
@@ -139,7 +147,7 @@ export function ListView() {
     [router, token, receive, setDetail],
   );
   // A dead link would otherwise keep retrying the socket forever.
-  const connection = useRealtime(missing ? null : token, onEvent, load, presence.link);
+  const connection = useRealtime(missing || unsynced ? null : token, onEvent, load, presence.link);
 
   function settle(itemId: string) {
     setSettling((s) => new Set(s).add(itemId));
@@ -373,7 +381,7 @@ export function ListView() {
               >
                 Tirar da tela inicial
               </button>
-              <DeleteListButton token={key} title={detail.list.title} />
+              <DeleteListButton token={key} listId={detail.list.id} title={detail.list.title} />
             </div>
           </>
         ) : (
@@ -479,22 +487,15 @@ function Title({ title, onRename }: { title: string; onRename: (title: string) =
   );
 }
 
-function DeleteListButton({ token, title }: { token: string; title: string }) {
+function DeleteListButton({ token, listId, title }: { token: string; listId: string; title: string }) {
   const router = useRouter();
   const [open, setOpen] = useState(false);
-  const [deleting, setDeleting] = useState(false);
 
-  async function del() {
-    setDeleting(true);
-    try {
-      await api("/list", { method: "DELETE", token });
-      dropToken(token);
-      router.replace("/");
-    } catch {
-      setDeleting(false);
-      setOpen(false);
-      toast("Não deu para apagar a lista.");
-    }
+  /** Queued like every other change, so it works offline. */
+  function del() {
+    queueDeleteList(token, listId);
+    dropToken(token);
+    router.replace("/");
   }
 
   return (
@@ -510,10 +511,9 @@ function DeleteListButton({ token, title }: { token: string; title: string }) {
       >
         <button
           onClick={del}
-          disabled={deleting}
-          className="press flex h-13 w-full items-center justify-center rounded-2xl bg-danger text-[17px] font-semibold text-white disabled:opacity-60"
+          className="press flex h-13 w-full items-center justify-center rounded-2xl bg-danger text-[17px] font-semibold text-white"
         >
-          {deleting ? "Apagando…" : "Apagar lista"}
+          Apagar lista
         </button>
         <button
           onClick={() => setOpen(false)}

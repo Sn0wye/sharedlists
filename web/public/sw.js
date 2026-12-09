@@ -1,9 +1,41 @@
 // Offline shell for the installable app. API and WebSocket traffic (another origin) is never cached.
-const CACHE = "listas-v2";
-const SHELL = ["/", "/list/", "/auth/callback/", "/manifest.webmanifest", "/icon-192.png"];
+const CACHE = "listas-v3";
+const PAGES = ["/", "/list/", "/auth/callback/"];
+const FILES = ["/manifest.webmanifest", "/icon-192.png"];
+/** Build assets a page's HTML references: every chunk its route needs. */
+const ASSET = /\/_next\/static\/[\w./-]+/g;
+
+/**
+ * Every page plus the build assets each one references, so a page never opened on this device
+ * (say, a list created offline on a fresh install) still loads offline. Pages are stored only
+ * once all their assets are, and chunks no page uses anymore (an older deploy) are dropped.
+ */
+async function refresh() {
+  const cache = await caches.open(CACHE);
+  const pages = await Promise.all(
+    PAGES.map(async (path) => {
+      const res = await fetch(path, { cache: "no-cache" });
+      if (!res.ok) throw new Error(`${path}: ${res.status}`);
+      return { path, res, html: await res.clone().text() };
+    }),
+  );
+  const keep = new Set(pages.flatMap((p) => p.html.match(ASSET) ?? []));
+  await Promise.all([...keep].map(async (path) => (await cache.match(path)) ?? cache.add(path)));
+  await Promise.all(pages.map((p) => cache.put(p.path, p.res)));
+  for (const req of await cache.keys()) {
+    const path = new URL(req.url).pathname;
+    if (path.startsWith("/_next/static/chunks/") && !keep.has(path)) await cache.delete(req);
+  }
+}
 
 self.addEventListener("install", (event) => {
-  event.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));
+  event.waitUntil(
+    caches
+      .open(CACHE)
+      .then((c) => c.addAll(FILES))
+      .then(refresh)
+      .then(() => self.skipWaiting()),
+  );
 });
 
 self.addEventListener("activate", (event) => {
@@ -15,6 +47,9 @@ self.addEventListener("activate", (event) => {
   );
 });
 
+/** A deploy doesn't change this file, so the pages are refreshed once per worker start instead. */
+let refreshed = false;
+
 self.addEventListener("fetch", (event) => {
   const req = event.request;
   const url = new URL(req.url);
@@ -25,8 +60,10 @@ self.addEventListener("fetch", (event) => {
     event.respondWith(
       fetch(req)
         .then((res) => {
-          const copy = res.clone();
-          caches.open(CACHE).then((c) => c.put(url.pathname, copy));
+          if (res.ok && !refreshed) {
+            refreshed = true;
+            event.waitUntil(refresh().catch(() => (refreshed = false)));
+          }
           return res;
         })
         .catch(() => caches.match(url.pathname).then((r) => r ?? caches.match("/"))),
@@ -34,9 +71,14 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
+  // Router payloads carry the list token in the URL and change per visit: never stored. Offline,
+  // the router falls back to loading the page, which comes from the cache above.
+  if (url.searchParams.has("_rsc")) return;
+
   // Hashed build assets never change; everything else is refreshed in the background.
   event.respondWith(
     caches.match(req).then((cached) => {
+      if (cached && url.pathname.startsWith("/_next/static/")) return cached;
       const network = fetch(req).then((res) => {
         if (res.ok) {
           const copy = res.clone();
@@ -44,8 +86,9 @@ self.addEventListener("fetch", (event) => {
         }
         return res;
       });
-      if (cached && url.pathname.startsWith("/_next/static/")) return cached;
-      return cached ?? network;
+      if (!cached) return network;
+      network.catch(() => {}); // offline: the cached copy is the answer
+      return cached;
     }),
   );
 });

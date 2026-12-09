@@ -4,12 +4,11 @@ import { animate, AnimatePresence, LayoutGroup, motion, useMotionValue, useTrans
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
-import { api, ApiError, type LinkedList, type SearchHit } from "@/lib/api";
+import { api, ApiError, newToken, uuid, type ListSummary, type SearchHit } from "@/lib/api";
 import { useAuth } from "@/lib/hooks";
-import { searchOffline } from "@/lib/offline";
+import { queueCreate, searchOffline } from "@/lib/offline";
 import { keepPins, setPinned, usePinned } from "@/lib/pins";
 import { listUrl, rememberList, savedStore, syncLists, type SavedList } from "@/lib/saved";
-import { toast } from "@/lib/toast";
 import { AccountButton } from "./AccountButton";
 import { Coffee, Pin, Plus, Search, X } from "./icons";
 import { ProgressRing } from "./ProgressRing";
@@ -43,7 +42,11 @@ export function HomeView() {
     const sync = () => document.visibilityState === "visible" && syncLists().catch(() => {});
     sync();
     document.addEventListener("visibilitychange", sync);
-    return () => document.removeEventListener("visibilitychange", sync);
+    window.addEventListener("online", sync);
+    return () => {
+      document.removeEventListener("visibilitychange", sync);
+      window.removeEventListener("online", sync);
+    };
   }, [status, userId]);
 
   const lists = [...saved].sort(byActivity);
@@ -65,19 +68,24 @@ export function HomeView() {
     if (hydrated) keepPins(new Set(saved.map((l) => l.id)));
   }, [hydrated, saved]);
 
-  async function create(e: React.FormEvent) {
+  /** Made on the device, id and link included, so it works offline; the outbox tells the server. */
+  function create(e: React.FormEvent) {
     e.preventDefault();
     const clean = title.trim();
     if (!clean || creating) return;
     setCreating(true);
-    try {
-      const linked = await api<LinkedList>("/lists", { method: "POST", body: { title: clean } });
-      rememberList(linked);
-      router.push(listUrl(linked.token));
-    } catch {
-      toast("Não deu para criar a lista. Confira sua conexão.");
-      setCreating(false);
-    }
+    const token = newToken();
+    const list: ListSummary = {
+      id: uuid(),
+      title: clean,
+      created_by: user?.id ?? null,
+      item_count: 0,
+      done_count: 0,
+      updated_at: new Date().toISOString(),
+    };
+    queueCreate(token, list);
+    rememberList({ token, list });
+    router.push(listUrl(token));
   }
 
   return (

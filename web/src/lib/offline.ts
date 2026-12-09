@@ -1,5 +1,8 @@
-// Offline support for everything inside a list: an outbox of pending writes kept in IndexedDB,
-// plus the last copy of each opened list so the app opens and searches without a connection.
+// Offline support: an outbox of pending writes kept in IndexedDB, plus the last copy of each
+// opened list so the app opens and searches without a connection.
+//
+// Lists can be created offline too: the device makes the list's id and link token, so the link
+// works right away, and the create is queued ahead of everything done in the new list.
 //
 // Conflict rules (the server stays the source of truth):
 // - Every write is idempotent. Adds carry the client-generated id, so a retry that already
@@ -8,7 +11,8 @@
 // - Ops are sent in the order they were made (consecutive adds and undos go as one batch).
 //   Whatever reaches the server last wins, the same as when two people tap at once online.
 // - Delete wins over edits: an edit or move on an item someone else deleted is dropped, and so
-//   is everything queued for a list that was deleted.
+//   is everything queued for a list that was deleted. Deleting a list drops what this device
+//   still had queued for it; a list the server never got is just forgotten.
 // - Queued ops on the same item collapse until their first send attempt: tick+untick leaves only
 //   the final value, a burst of quantity taps or moves leaves the last one, add+delete leaves
 //   nothing, delete+undo leaves the item as it was. An op that was already attempted (the server
@@ -19,8 +23,8 @@
 //   never keeps showing a change that didn't stick.
 
 import { useMemo, useSyncExternalStore } from "react";
-import { api, ApiError, uuid, type Item, type ListDetail, type SearchHit } from "./api";
-import { idbGet, idbSet, idbUpdate } from "./idb";
+import { api, ApiError, sessionReady, uuid, type Item, type ListDetail, type ListSummary, type SearchHit } from "./api";
+import { idbDelete, idbGet, idbSet, idbUpdate } from "./idb";
 import { deviceHeaders } from "./push";
 import { toast } from "./toast";
 
@@ -32,7 +36,10 @@ export type Op =
   | (Base & { kind: "move"; after: string | null; position: string | null })
   | (Base & { kind: "delete" })
   | (Base & { kind: "restore"; item: Item })
-  | (Base & { kind: "rename"; title: string });
+  | (Base & { kind: "rename"; title: string })
+  | (Base & { kind: "create"; list: ListSummary })
+  | (Base & { kind: "deleteList" });
+type CreateOp = Op & { kind: "create" };
 
 const KEY = "outbox";
 /** Server limits: `MAX_BATCH` items per add, and far more per restore. */
@@ -106,6 +113,12 @@ async function reload() {
   if (stored && writes === 0) set({ ops: stored });
 }
 
+/** Resolves once the stored queue is loaded, so `isUnsynced` can be trusted. */
+export function outboxReady() {
+  startOutbox();
+  return ready;
+}
+
 export function startOutbox() {
   if (started || typeof window === "undefined") return;
   started = true;
@@ -127,6 +140,9 @@ export function startOutbox() {
 
 const idle = (o: Op, itemId: string) => o.itemId === itemId && !o.sending;
 const base = (token: string, listId: string, itemId: string) => ({ id: uuid(), token, listId, itemId });
+/** List-level ops use this in place of an item id. */
+const listKey = (listId: string) => `list:${listId}`;
+const isCreate = (o: Op): o is CreateOp => o.kind === "create";
 /** Replaces a not-yet-sent op of the same kind on the same item: only the final value matters. */
 const replacing = (op: Op) => (ops: Op[]) => [...ops.filter((o) => !(idle(o, op.itemId) && o.kind === op.kind)), op];
 const queue = (fn: (ops: Op[]) => Op[]) => void persist(fn).then(flush);
@@ -150,9 +166,33 @@ export function queueMove(token: string, item: Item, after: string | null, posit
   queue(replacing({ ...base(token, item.list_id, item.id), kind: "move", after, position }));
 }
 
-export function queueRename(token: string, listId: string, title: string) {
-  queue(replacing({ ...base(token, listId, `list:${listId}`), kind: "rename", title }));
+/** A list made on this device. It is saved locally first, so it opens before the server has it. */
+export function queueCreate(token: string, list: ListSummary) {
+  saveList(token, { list, items: [] });
+  queue((ops) => [...ops, { ...base(token, list.id, listKey(list.id)), kind: "create", list }]);
 }
+
+export function queueRename(token: string, listId: string, title: string) {
+  queue((ops) => {
+    // Still unsent: the list is simply created with the new title.
+    const create = ops.find((o): o is CreateOp => isCreate(o) && o.listId === listId && !o.sending);
+    if (create) return ops.map((o) => (o === create ? { ...create, list: { ...create.list, title } } : o));
+    return replacing({ ...base(token, listId, listKey(listId)), kind: "rename", title })(ops);
+  });
+}
+
+/** Everything queued for the list goes; the server only hears about it if it may have the list. */
+export function queueDeleteList(token: string, listId: string) {
+  void idbDelete(snapshotKey(token)).catch(() => {});
+  queue((ops) => {
+    const neverSent = ops.some((o) => isCreate(o) && o.listId === listId && !o.sending);
+    const rest = ops.filter((o) => o.listId !== listId);
+    return neverSent ? rest : [...rest, { ...base(token, listId, listKey(listId)), kind: "deleteList" }];
+  });
+}
+
+/** The list was made on this device and the server doesn't have it yet. */
+export const isUnsynced = (token: string) => state.ops.some((o) => isCreate(o) && o.token === token);
 
 export function queueDelete(token: string, items: Item[]) {
   queue((ops) => {
@@ -212,6 +252,9 @@ export function withPending(d: ListDetail | null): ListDetail | null {
       case "rename":
         list = { ...list, title: op.title };
         break;
+      case "create":
+      case "deleteList":
+        break;
     }
   }
   return { list, items };
@@ -267,6 +310,12 @@ async function send(batch: Op[]): Promise<Outcome> {
       case "rename":
         await api("/list", { method: "PATCH", body: { title: op.title }, ...opts });
         break;
+      case "create":
+        await api("/lists", { method: "POST", body: { id: op.listId, token: op.token, title: op.list.title } });
+        break;
+      case "deleteList":
+        await api("/list", { method: "DELETE", ...opts });
+        break;
     }
     return "ok";
   } catch (e) {
@@ -274,8 +323,10 @@ async function send(batch: Op[]): Promise<Outcome> {
     if (transient(e)) return "retry";
     const status = (e as ApiError).status;
     if (op.kind === "add" && status === 409) return batch.length === 1 ? "ok" : "retry-single"; // an earlier attempt landed
-    if (op.kind === "delete" && status === 404) return "ok"; // someone else deleted it first
+    if ((op.kind === "delete" || op.kind === "deleteList") && status === 404) return "ok"; // already gone
     if ((op.kind === "add" || op.kind === "rename") && status === 404) return "list-gone";
+    // A retry that landed answers 200, so this is a real refusal; nothing queued for the list can work.
+    if (op.kind === "create") return "list-gone";
     return "drop";
   }
 }
@@ -313,6 +364,8 @@ export async function flush() {
 async function drain() {
   let discarded = 0;
   let single = false;
+  // A session that couldn't refresh offline gets another try, so these changes carry the user's name.
+  await sessionReady();
   try {
     for (;;) {
       await reload();
@@ -357,6 +410,14 @@ const snapshotKey = (token: string) => `list:${token}`;
 export async function loadList(token: string): Promise<ListDetail> {
   startOutbox();
   await ready;
+  if (state.ops.some((o) => o.kind === "deleteList" && o.token === token)) throw new ApiError(404, "deleted");
+  const create = state.ops.find((o): o is CreateOp => isCreate(o) && o.token === token);
+  if (create) {
+    // The server would answer 404 until the queued create reaches it.
+    void flush();
+    const cached = await idbGet<ListDetail>(snapshotKey(token)).catch(() => undefined);
+    return cached ?? { list: create.list, items: [] };
+  }
   try {
     const value = await api<ListDetail>("/list", { token });
     saveList(token, value);

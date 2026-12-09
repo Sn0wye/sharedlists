@@ -1,6 +1,7 @@
 //! Lists reached by a secret link, no login needed.
 //!
-//! Each list has one token (128 random bits); only its SHA-256 is stored. Every list and item
+//! Each list has one token (128 random bits, made by the client when it creates the list
+//! offline, else by the server); only its SHA-256 is stored. Every list and item
 //! route takes it in the `X-List-Token` header, the WebSocket as `?list=`. An unknown token
 //! gets a 404, so a wrong link can't tell whether a list exists. There is no global listing:
 //! a device only knows the lists whose links it has opened.
@@ -150,6 +151,11 @@ fn new_token() -> String {
     URL_SAFE_NO_PAD.encode(rand::random::<[u8; 16]>())
 }
 
+/// A token the client generated has to look like ours: 128 bits, base64url without padding.
+fn valid_token(token: &str) -> bool {
+    token.len() == 22 && URL_SAFE_NO_PAD.decode(token).is_ok_and(|b| b.len() == 16)
+}
+
 fn hash(token: &str) -> Vec<u8> {
     Sha256::digest(token.as_bytes()).to_vec()
 }
@@ -193,24 +199,52 @@ impl FromRequestParts<AppState> for Access {
 #[derive(Deserialize)]
 struct CreateList {
     title: String,
+    /// Sent together by clients that create lists offline: the id and link token are made on
+    /// the device, so the link works before the server has heard of the list.
+    id: Option<Uuid>,
+    token: Option<String>,
 }
 
+/// Idempotent when the client picks the id and token: a retry of a create that already landed
+/// answers 200 with the list as it is now. An id or token taken by another list is a 409.
 async fn create_list(
     State(state): State<AppState>,
     user: MaybeUser,
     Json(body): Json<CreateList>,
 ) -> AppResult<(StatusCode, Json<Linked>)> {
-    let id = Uuid::new_v4();
-    let token = new_token();
-    sqlx::query("INSERT INTO lists (id, title, created_by, token_hash) VALUES ($1, $2, $3, $4)")
-        .bind(id)
-        .bind(clean(&body.title, MAX_TITLE)?)
-        .bind(user.id())
-        .bind(hash(&token))
-        .execute(&state.db)
-        .await?;
+    let title = clean(&body.title, MAX_TITLE)?;
+    let (id, token) = match (body.id, body.token) {
+        (Some(id), Some(token)) if valid_token(&token) => (id, token),
+        (None, None) => (Uuid::new_v4(), new_token()),
+        _ => return Err(AppError::BadRequest("bad id or token")),
+    };
+    let inserted = sqlx::query(
+        "INSERT INTO lists (id, title, created_by, token_hash) VALUES ($1, $2, $3, $4)
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(id)
+    .bind(title)
+    .bind(user.id())
+    .bind(hash(&token))
+    .execute(&state.db)
+    .await?
+    .rows_affected()
+        == 1;
+    if !inserted {
+        // Only the same id with the same token is a retry. Never reveal anything else.
+        let retry: Option<Uuid> =
+            sqlx::query_scalar("SELECT id FROM lists WHERE id = $1 AND token_hash = $2")
+                .bind(id)
+                .bind(hash(&token))
+                .fetch_optional(&state.db)
+                .await?;
+        if retry.is_none() {
+            return Err(AppError::Conflict("list exists"));
+        }
+    }
     let list = summary(&state, id).await?;
-    Ok((StatusCode::CREATED, Json(Linked { token, list })))
+    let status = if inserted { StatusCode::CREATED } else { StatusCode::OK };
+    Ok((status, Json(Linked { token, list })))
 }
 
 #[derive(Deserialize)]

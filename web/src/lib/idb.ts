@@ -31,6 +31,8 @@ export const idbGet = <T>(key: string) => run<T | undefined>("readonly", (s) => 
 
 export const idbSet = (key: string, value: unknown) => run<void>("readwrite", (s) => void s.put(value, key));
 
+export const idbDelete = (key: string) => run<void>("readwrite", (s) => void s.delete(key));
+
 /** Read-modify-write in one transaction, so two tabs can't interleave and lose a write. */
 export function idbUpdate<T>(key: string, fn: (current: T | undefined) => T): Promise<T> {
   let next: T;
