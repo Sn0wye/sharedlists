@@ -1,15 +1,20 @@
 # syntax=docker/dockerfile:1
 
-FROM rust:1-slim-bookworm AS builder
+# cargo-chef caches the dependency build in its own layer, so code-only changes
+# recompile just this crate instead of the whole dependency tree.
+FROM rust:1-slim-bookworm AS chef
+RUN cargo install cargo-chef --locked
 WORKDIR /app
-# Dependencies build in their own layer against an empty main, so code-only
-# changes recompile just this crate instead of the whole dependency tree.
-COPY Cargo.toml Cargo.lock ./
-RUN mkdir src && echo 'fn main() {}' > src/main.rs && cargo build --release --locked --bin api
+
+FROM chef AS planner
 COPY . .
-# Cargo compares mtimes: without the touch, sources older than the layer above
-# would count as already built and the empty main would ship.
-RUN touch src/main.rs && cargo build --release --locked --bin api
+RUN cargo chef prepare --recipe-path recipe.json
+
+FROM chef AS builder
+COPY --from=planner /app/recipe.json recipe.json
+RUN cargo chef cook --release --recipe-path recipe.json
+COPY . .
+RUN cargo build --release --locked --bin api
 
 # Distroless: glibc + CA certs only, no shell, runs as non-root.
 FROM gcr.io/distroless/cc-debian12:nonroot

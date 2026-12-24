@@ -1,60 +1,75 @@
-# TEMPORARY: measures old vs new image builds on this PR. Never pushes or deploys.
+# TEMPORARY: measures the image build on this PR. Never pushes or deploys.
 name: Bench
 on:
   pull_request:
     paths: ['.github/workflows/bench.yml']
 permissions:
   contents: read
+env:
+  RUST_IMAGE: rust:1-slim-bookworm
 jobs:
   cold:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 15
-    strategy:
+    strategy: &strategy
       fail-fast: false
-      matrix: &variants
-        include:
-          - { variant: old, ref: origin/main, compression: gzip }
-          - { variant: old-zstd, ref: origin/main, compression: zstd }
-          - { variant: new, ref: HEAD, compression: zstd }
+      matrix:
+        sample: [a, b]
     steps: &steps
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-          fetch-depth: 0
-      - run: git show ${{ matrix.ref }}:api/Dockerfile > "$RUNNER_TEMP/Dockerfile"
       - if: github.job == 'code'
         run: echo '// bench' >> api/src/main.rs
       - if: github.job == 'deps'
         run: |
           sed -i 's/"time", "io-util"/"time", "io-util", "fs"/' api/Cargo.toml
-          git diff --stat --exit-code && exit 1 || true
+          if git diff --quiet; then exit 1; fi
       - uses: docker/setup-buildx-action@v4
+      - name: Read Rust version
+        id: rust
+        run: echo "version=$(docker run --rm "$RUST_IMAGE" rustc --version | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
+
+      # A cached target/ survives Cargo.lock changes (only what changed recompiles),
+      # which a cached Docker layer does not. A new Rust version starts clean.
+      - name: Cache Cargo
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            api/target/release
+          key: bench-${{ github.run_id }}-${{ matrix.sample }}-${{ runner.arch }}-${{ steps.rust.outputs.version }}-${{ hashFiles('api/Cargo.toml', 'api/Cargo.lock') }}
+          restore-keys: bench-${{ github.run_id }}-${{ matrix.sample }}-${{ runner.arch }}-${{ steps.rust.outputs.version }}-
+
+      - name: Compile
+        run: |
+          docker run --rm --workdir /app \
+            --volume "$PWD/api:/app" \
+            --volume "$HOME/.cargo/registry:/usr/local/cargo/registry" \
+            "$RUST_IMAGE" cargo build --release --locked --bin api
+          install -D api/target/release/api "$RUNNER_TEMP/builder/app/target/release/api"
+
       - name: Build
         uses: docker/build-push-action@v7
         with:
           context: ./api
-          file: ${{ runner.temp }}/Dockerfile
+          file: api/Dockerfile
           platforms: linux/arm64
           load: true
           tags: bench
-          cache-from: type=gha,scope=bench-${{ github.run_id }}-${{ matrix.variant }}
-          cache-to: type=gha,mode=max,compression=${{ matrix.compression }},scope=bench-${{ github.run_id }}-${{ matrix.variant }}${{ github.job == 'deps' && '-deps' || '' }}
+          build-contexts: builder=${{ runner.temp }}/builder
       - name: Smoke test
-        # An empty main would exit 0 with no output. Throwaway keys, not printed.
         run: docker run --rm bench vapid-keys | grep -c VAPID && docker image ls bench
   code:
     needs: cold
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix: *variants
+    strategy: *strategy
     steps: *steps
   deps:
     needs: cold
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix: *variants
+    strategy: *strategy
     steps: *steps
