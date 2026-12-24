@@ -19,11 +19,9 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - if: github.job == 'code'
-        run: echo '// bench' >> api/src/main.rs
       - if: github.job == 'deps'
         run: |
-          sed -i 's/"time", "io-util"/"time", "io-util", "fs"/' api/Cargo.toml
+          sed -i 's/"time", "io-util"/"time", "io-util", "process"/' api/Cargo.toml
           if git diff --quiet; then exit 1; fi
       - uses: docker/setup-buildx-action@v4
       - name: Read Rust version
@@ -61,12 +59,6 @@ jobs:
           build-contexts: builder=${{ runner.temp }}/builder
       - name: Smoke test
         run: docker run --rm bench vapid-keys | grep -c VAPID && docker image ls bench
-  code:
-    needs: cold
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 15
-    strategy: *strategy
-    steps: *steps
   deps:
     needs: cold
     runs-on: ubuntu-24.04-arm
