@@ -42,4 +42,5 @@ jobs:
         run: pnpm lint
 
       - name: Type check
-        run: pnpm exec tsc --noEmit
+        # typegen writes the route types (LayoutProps) that `next build` would.
+        run: pnpm exec next typegen && pnpm exec tsc --noEmit
