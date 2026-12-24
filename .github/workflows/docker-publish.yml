@@ -55,7 +55,8 @@ jobs:
             ghcr.io/${{ steps.repo.outputs.name }}:latest
             ghcr.io/${{ steps.repo.outputs.name }}:${{ github.sha }}
           cache-from: type=gha
-          cache-to: type=gha,mode=max
+          # zstd: gzip spends ~25 s compressing the dependency layer.
+          cache-to: type=gha,mode=max,compression=zstd
 
       - name: Deploy to Coolify
         env:
